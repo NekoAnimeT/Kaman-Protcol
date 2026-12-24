@@ -1,9 +1,15 @@
 #!/usr/bin/env bash
 # Kaman installer / updater.
+# One-line install (downloads binary or builds from source):
+#   curl -fsSL https://raw.githubusercontent.com/NekoAnimeT/Kaman-Protcol/main/install.sh | sudo bash
+# From a release tarball / clone:
 #   sudo ./install.sh [--port 443] [--host IP] [--user amir]
 #   sudo ./install.sh --update        # replace binary, keep config/users/keys
 set -euo pipefail
-cd "$(dirname "$0")"
+KAMAN_REPO="${KAMAN_REPO:-NekoAnimeT/Kaman-Protcol}"
+RAW="https://raw.githubusercontent.com/$KAMAN_REPO/main"
+RELEASE="https://github.com/$KAMAN_REPO/releases/latest/download"
+if [ -f "$0" ]; then cd "$(dirname "$0")"; fi
 
 PORT=""; HOST=""; USER_NAME="amir"; UPDATE=0
 while [ $# -gt 0 ]; do
@@ -97,18 +103,42 @@ case "$(uname -m)" in
   *) echo "unsupported architecture: $(uname -m)" >&2; exit 1 ;;
 esac
 
+# --- acquire the kaman binary ------------------------------------------------
+# Order: bundled in tarball -> GitHub Release asset -> build from local
+# source -> download source from GitHub and build (Go fetched if needed).
+ensure_go() {
+  if command -v go >/dev/null; then command -v go; return; fi
+  if [ ! -x /tmp/kaman-go/go/bin/go ]; then
+    echo "downloading Go toolchain to build from source..." >&2
+    mkdir -p /tmp/kaman-go
+    curl -fsSL "https://go.dev/dl/go1.24.5.linux-$ARCH.tar.gz" | tar -xz -C /tmp/kaman-go
+  fi
+  echo /tmp/kaman-go/go/bin/go
+}
+build_from() { # $1 = source dir
+  local go_bin; go_bin="$(ensure_go)"
+  echo "building kaman from source in $1 ..." >&2
+  (cd "$1" && CGO_ENABLED=0 "$go_bin" build -trimpath -ldflags='-s -w' \
+     -o /tmp/kaman-build ./cmd/kaman)
+  echo /tmp/kaman-build
+}
 BIN_SRC=""
 for candidate in "bin/kaman-linux-$ARCH" "kaman-linux-$ARCH" "./kaman"; do
   if [ -f "$candidate" ]; then BIN_SRC="$candidate"; break; fi
 done
 if [ -z "$BIN_SRC" ]; then
-  if command -v go >/dev/null && [ -f go.mod ]; then
-    echo "building from source..."
-    CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o /tmp/kaman-build ./cmd/kaman
-    BIN_SRC=/tmp/kaman-build
+  if curl -fsSL "$RELEASE/kaman-linux-$ARCH" -o /tmp/kaman-download 2>/dev/null \
+     && chmod +x /tmp/kaman-download && /tmp/kaman-download version >/dev/null 2>&1; then
+    echo "downloaded prebuilt binary from GitHub Release"
+    BIN_SRC=/tmp/kaman-download
+  elif [ -f go.mod ] && [ -d cmd/kaman ]; then
+    BIN_SRC="$(build_from "$PWD")"
   else
-    echo "no bundled binary for $ARCH and no Go toolchain to build from source" >&2
-    exit 1
+    echo "downloading Kaman source from GitHub..."
+    rm -rf /tmp/kaman-src && mkdir -p /tmp/kaman-src
+    curl -fsSL "https://codeload.github.com/$KAMAN_REPO/tar.gz/refs/heads/main" \
+      | tar -xz -C /tmp/kaman-src --strip-components=1
+    BIN_SRC="$(build_from /tmp/kaman-src)"
   fi
 fi
 chmod +x "$BIN_SRC"
@@ -126,11 +156,24 @@ if [ -f /etc/kaman/server.json ]; then
 fi
 
 install -m 0755 "$BIN_SRC" /usr/local/bin/kaman
-install -m 0755 scripts/kamanctl.sh /usr/local/bin/kamanctl
-install -m 0755 scripts/nat.sh /usr/local/lib/kaman/nat.sh
-install -m 0755 install.sh /usr/local/lib/kaman/install.sh
-install -m 0755 uninstall.sh /usr/local/lib/kaman/uninstall.sh
-cp -rf scripts /usr/local/lib/kaman/ 2>/dev/null || true
+# Helper scripts: local copy when present, otherwise fetch from GitHub
+# (one-line curl install has no local files).
+install_script() { # $1 = repo-relative path, $2 = destination
+  if [ -f "$1" ]; then
+    install -m 0755 "$1" "$2"
+  elif [ -f "/tmp/kaman-src/$1" ]; then
+    install -m 0755 "/tmp/kaman-src/$1" "$2"
+  else
+    curl -fsSL "$RAW/$1" -o "$2" && chmod 0755 "$2"
+  fi
+}
+install_script scripts/kamanctl.sh /usr/local/bin/kamanctl
+install_script scripts/nat.sh /usr/local/lib/kaman/nat.sh
+install_script install.sh /usr/local/lib/kaman/install.sh
+install_script uninstall.sh /usr/local/lib/kaman/uninstall.sh
+mkdir -p /usr/local/lib/kaman/scripts
+install_script scripts/kamanctl.sh /usr/local/lib/kaman/scripts/kamanctl.sh
+install_script scripts/nat.sh /usr/local/lib/kaman/scripts/nat.sh
 
 # Create config + first user if absent; never overwrite existing keys/users.
 INIT_ARGS=(ctl init --port "$PORT" --user "$USER_NAME")

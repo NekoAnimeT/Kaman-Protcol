@@ -30,12 +30,23 @@ Android app, optional web panel on the same server.
 
 ## Install on a Linux server
 
+One line (downloads the prebuilt binary, or builds from source):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/NekoAnimeT/Kaman-Protcol/main/install.sh | sudo bash
+```
+
+Or from a release tarball:
+
 ```bash
 tar -xzf kaman-v0.2.0.tar.gz
 cd kaman-v0.2.0
 sudo ./install.sh                 # suggests a free port + detects public IP
 # options: --port 443 --host YOUR_IP --user NAME
 ```
+
+Update later with the same one-liner, or `kamanctl update <tarball>`;
+config, keys and users are preserved.
 
 The installer prints a `kaman://` link for the first user. Keep it
 secret — it contains the client private key.
