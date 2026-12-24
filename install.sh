@@ -1,0 +1,201 @@
+#!/usr/bin/env bash
+# Kaman installer / updater.
+#   sudo ./install.sh [--port 443] [--host IP] [--user amir]
+#   sudo ./install.sh --update        # replace binary, keep config/users/keys
+set -euo pipefail
+cd "$(dirname "$0")"
+
+PORT=""; HOST=""; USER_NAME="amir"; UPDATE=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --update) UPDATE=1; shift ;;
+    --port) PORT="$2"; shift 2 ;;
+    --host) HOST="$2"; shift 2 ;;
+    --user) USER_NAME="$2"; shift 2 ;;
+    -h|--help) grep '^#' "$0" | head -5; exit 0 ;;
+    *) echo "unknown option: $1" >&2; exit 2 ;;
+  esac
+done
+
+[ "$(id -u)" -eq 0 ] || { echo "run as root: sudo ./install.sh" >&2; exit 1; }
+command -v systemctl >/dev/null || { echo "systemd is required" >&2; exit 1; }
+
+
+# --- preflight -------------------------------------------------------------
+if [ ! -e /dev/net/tun ]; then
+  echo "ERROR: /dev/net/tun not found. This server/container cannot run a TUN VPN" >&2
+  echo "(on OpenVZ/LXC ask the provider to enable TUN, or use a KVM VPS)." >&2
+  exit 1
+fi
+# Install missing basics on Debian/Ubuntu.
+MISSING=""
+command -v ip >/dev/null || MISSING="$MISSING iproute2"
+command -v iptables >/dev/null || MISSING="$MISSING iptables"
+command -v curl >/dev/null || MISSING="$MISSING curl"
+if [ -n "$MISSING" ] && command -v apt-get >/dev/null; then
+  echo "installing dependencies:$MISSING"
+  apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq $MISSING
+fi
+# Handshake uses timestamps; keep the clock synced.
+timedatectl set-ntp true >/dev/null 2>&1 || true
+if [ -f /etc/kaman/server.json ]; then
+  echo "existing Kaman install found: keys, users and port will be preserved"
+fi
+
+udp_free() { ! ss -lun 2>/dev/null | awk '{print $5}' | grep -qE "[:.]$1$"; }
+
+# --- smart port suggestion ---------------------------------------------------
+if [ -z "$PORT" ] && [ ! -f /etc/kaman/server.json ]; then
+  SUGGESTED=""; REASON=""
+  for cand in "443 best stealth, same port as HTTPS/QUIC" \
+              "8443 HTTPS-alternate, usually open" \
+              "2053 Cloudflare-friendly alternate" \
+              "2083 Cloudflare-friendly alternate" \
+              "51820 WireGuard-style high port"; do
+    set -- $cand; p="$1"; shift
+    if udp_free "$p"; then SUGGESTED="$p"; REASON="$*"; break; fi
+    echo "port $p/udp is in use, skipping"
+  done
+  if [ -z "$SUGGESTED" ]; then
+    SUGGESTED=$((20000 + RANDOM % 40000)); REASON="random high port"
+  fi
+  echo "Suggested port: $SUGGESTED/udp ($REASON)"
+  if [ -t 0 ]; then
+    printf "Press Enter to accept, or type another port: "
+    read -r ANSWER || ANSWER=""
+    if [ -n "$ANSWER" ]; then PORT="$ANSWER"; else PORT="$SUGGESTED"; fi
+  else
+    PORT="$SUGGESTED"
+  fi
+  case "$PORT" in *[!0-9]*|"") echo "invalid port: $PORT" >&2; exit 1;; esac
+  if ! udp_free "$PORT"; then
+    echo "WARNING: $PORT/udp looks in use by another service."
+    if [ -t 0 ]; then
+      printf "Continue anyway? [y/N] "; read -r ANSWER || ANSWER=""
+      case "$ANSWER" in y|Y|yes) ;; *) echo "cancelled"; exit 1;; esac
+    fi
+  fi
+fi
+[ -n "$PORT" ] || PORT=443
+
+# --- public host detection ---------------------------------------------------
+if [ -z "$HOST" ]; then
+  HOST="$(curl -fsS --max-time 4 https://api.ipify.org 2>/dev/null || curl -fsS --max-time 4 https://ifconfig.me 2>/dev/null || true)"
+  if [ -n "$HOST" ]; then
+    echo "Detected public IP: $HOST"
+    if [ -t 0 ]; then
+      printf "Press Enter to use it in client links, or type a domain/IP: "
+      read -r ANSWER || ANSWER=""
+      [ -n "$ANSWER" ] && HOST="$ANSWER"
+    fi
+  fi
+fi
+
+case "$(uname -m)" in
+  x86_64|amd64) ARCH=amd64 ;;
+  aarch64|arm64) ARCH=arm64 ;;
+  *) echo "unsupported architecture: $(uname -m)" >&2; exit 1 ;;
+esac
+
+BIN_SRC=""
+for candidate in "bin/kaman-linux-$ARCH" "kaman-linux-$ARCH" "./kaman"; do
+  if [ -f "$candidate" ]; then BIN_SRC="$candidate"; break; fi
+done
+if [ -z "$BIN_SRC" ]; then
+  if command -v go >/dev/null && [ -f go.mod ]; then
+    echo "building from source..."
+    CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o /tmp/kaman-build ./cmd/kaman
+    BIN_SRC=/tmp/kaman-build
+  else
+    echo "no bundled binary for $ARCH and no Go toolchain to build from source" >&2
+    exit 1
+  fi
+fi
+chmod +x "$BIN_SRC"
+echo "installing $("$BIN_SRC" version) ($ARCH)"
+
+mkdir -p /usr/local/lib/kaman /etc/kaman
+chmod 700 /etc/kaman
+
+# Backup for rollback (binary + config), kept across updates.
+if [ -x /usr/local/bin/kaman ]; then
+  cp -f /usr/local/bin/kaman /usr/local/lib/kaman/kaman.prev
+fi
+if [ -f /etc/kaman/server.json ]; then
+  tar -czf "/usr/local/lib/kaman/config-backup-$(date +%Y%m%d-%H%M%S).tar.gz" -C /etc kaman 2>/dev/null || true
+fi
+
+install -m 0755 "$BIN_SRC" /usr/local/bin/kaman
+install -m 0755 scripts/kamanctl.sh /usr/local/bin/kamanctl
+install -m 0755 scripts/nat.sh /usr/local/lib/kaman/nat.sh
+install -m 0755 install.sh /usr/local/lib/kaman/install.sh
+install -m 0755 uninstall.sh /usr/local/lib/kaman/uninstall.sh
+cp -rf scripts /usr/local/lib/kaman/ 2>/dev/null || true
+
+# Create config + first user if absent; never overwrite existing keys/users.
+INIT_ARGS=(ctl init --port "$PORT" --user "$USER_NAME")
+[ -n "$HOST" ] && INIT_ARGS+=(--host "$HOST")
+/usr/local/bin/kaman "${INIT_ARGS[@]}"
+
+cat > /etc/systemd/system/kaman.service <<'UNIT'
+[Unit]
+Description=Kaman stealth tunnel protocol server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStartPre=/usr/local/lib/kaman/nat.sh up
+ExecStart=/usr/local/bin/kaman server --config /etc/kaman/server.json
+ExecStopPost=/usr/local/lib/kaman/nat.sh down
+Restart=on-failure
+RestartSec=3
+AmbientCapabilities=CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_ADMIN
+NoNewPrivileges=true
+ProtectSystem=full
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+
+echo "net.ipv4.ip_forward=1" > /etc/sysctl.d/99-kaman.conf
+sysctl -w net.ipv4.ip_forward=1 >/dev/null || true
+
+# Open the UDP port if ufw is active.
+LISTEN_PORT="$(grep -o '":[0-9]*"' /etc/kaman/server.json | head -1 | tr -d ':"' || echo "$PORT")"
+if command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q "Status: active"; then
+  ufw allow "${LISTEN_PORT:-$PORT}/udp" comment "kaman" >/dev/null || true
+  echo "ufw: allowed ${LISTEN_PORT:-$PORT}/udp"
+fi
+
+systemctl daemon-reload
+systemctl enable kaman >/dev/null 2>&1 || true
+systemctl restart kaman
+sleep 1
+if ! systemctl is-active --quiet kaman; then
+  echo "kaman failed to start; recent logs:" >&2
+  journalctl -u kaman -n 30 --no-pager >&2 || true
+  if [ "$UPDATE" -eq 1 ] && [ -x /usr/local/lib/kaman/kaman.prev ]; then
+    echo "rolling back to previous binary..." >&2
+    install -m 0755 /usr/local/lib/kaman/kaman.prev /usr/local/bin/kaman
+    systemctl restart kaman || true
+  fi
+  exit 1
+fi
+
+echo
+echo "Kaman is running on UDP port ${LISTEN_PORT:-$PORT}."
+echo "Open the panel menu any time by typing:  kaman"
+echo "Or manage it directly (no web panel needed):"
+echo "  kamanctl status"
+echo "  kamanctl user add <name>      # create user + print kaman:// link"
+echo "  kamanctl user list"
+echo "  kamanctl user link <name>     # show link again"
+echo "  kamanctl user remove <name>"
+echo "  kamanctl logs                 # live logs"
+echo "  kamanctl restart"
+echo "  kamanctl update <tarball>     # update from a new release tarball"
+echo "  kamanctl uninstall [--purge]  # remove (config kept unless --purge)"
