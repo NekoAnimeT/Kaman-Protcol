@@ -185,6 +185,8 @@ cat > /etc/systemd/system/kaman.service <<'UNIT'
 Description=Kaman stealth tunnel protocol server
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
 
 [Service]
 Type=simple
@@ -193,8 +195,8 @@ ExecStart=/usr/local/bin/kaman server --config /etc/kaman/server.json
 ExecStopPost=/usr/local/lib/kaman/nat.sh down
 Restart=on-failure
 RestartSec=3
-AmbientCapabilities=CAP_NET_ADMIN
-CapabilityBoundingSet=CAP_NET_ADMIN
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
 NoNewPrivileges=true
 ProtectSystem=full
 ProtectHome=true
