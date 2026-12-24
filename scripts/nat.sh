@@ -6,8 +6,23 @@ IFACE="$(ip route show default 2>/dev/null | awk '/default/ {print $5; exit}')"
 [ -n "$IFACE" ] || IFACE="eth0"
 command -v iptables >/dev/null 2>&1 || { echo "iptables not found, skipping NAT" >&2; exit 0; }
 
-add() { iptables -C "$@" 2>/dev/null || iptables -A "$@"; }
-del() { iptables -D "$@" 2>/dev/null || true; }
+# -t <table> must come before -C/-A/-D, so handle it separately.
+add() {
+  if [ "${1:-}" = "-t" ]; then
+    local table="$2"; shift 2
+    iptables -t "$table" -C "$@" 2>/dev/null || iptables -t "$table" -A "$@"
+  else
+    iptables -C "$@" 2>/dev/null || iptables -A "$@"
+  fi
+}
+del() {
+  if [ "${1:-}" = "-t" ]; then
+    local table="$2"; shift 2
+    iptables -t "$table" -D "$@" 2>/dev/null || true
+  else
+    iptables -D "$@" 2>/dev/null || true
+  fi
+}
 
 case "${1:-up}" in
   up)
